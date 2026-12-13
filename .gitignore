@@ -1,3 +1,6 @@
 # Local secrets
 .env
 backups/
+# IDE
+.openidea/
+.idea/

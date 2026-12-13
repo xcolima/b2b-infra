@@ -195,8 +195,6 @@ services:
         condition: service_healthy
       b2b-kafka:
         condition: service_healthy
-      b2b-pim:
-        condition: service_healthy
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8082/actuator/health"]
       interval: 5s
@@ -257,12 +255,6 @@ services:
         condition: service_healthy
       b2b-auth:
         condition: service_healthy
-      b2b-pim:
-        condition: service_healthy
-      b2b-oms:
-        condition: service_healthy
-      b2b-cct:
-        condition: service_healthy
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/actuator/health"]
       interval: 5s
@@ -283,27 +275,7 @@ services:
       b2b-storage:
         condition: service_healthy
 
-  # Public entry with automatic HTTPS: only for the server, needs DOMAIN pointing to it
-  edge:
-    profiles: [edge]
-    image: caddy:2-alpine
-    restart: unless-stopped
-    mem_limit: 64m
-    environment:
-      DOMAIN: ${DOMAIN:-localhost}
-    ports:
-      - "80:80"
-      - "443:443"
-    volumes:
-      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro,z
-      - caddy-data:/data
-      - caddy-config:/config
-    depends_on:
-      - app-web
-
 volumes:
   db-data:
   storage-data:
   kafka-data:
-  caddy-data:
-  caddy-config:
