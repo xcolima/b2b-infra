@@ -1,0 +1,105 @@
+name: Deploy
+
+# Manual on purpose: run it from the Actions tab after the configuration is merged
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-prod
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  DEPLOY_DIR: /opt/colima
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: prod
+    timeout-minutes: 15
+    steps:
+      - name: 1. Get b2b-infra
+        uses: actions/checkout@v4
+        with:
+          path: infra
+
+      - name: 1. Get b2b-configs
+        uses: actions/checkout@v4
+        with:
+          repository: xcolima/b2b-configs
+          ssh-key: ${{ secrets.CONFIGS_DEPLOY_KEY }}
+          path: configs
+
+      - name: 2. Decrypt the prod secrets
+        env:
+          SOPS_AGE_KEY: ${{ secrets.SOPS_AGE_KEY }}
+        run: |
+          curl -fsSLo sops https://github.com/getsops/sops/releases/download/v3.13.3/sops-v3.13.3.linux.amd64
+          echo "e5bec3346a873ae91d871550f3e698c1aad962aff462a080e40f25fde17fef6b  sops" | sha256sum -c -
+          chmod +x sops
+          mkdir -p out
+          (umask 077; for file in configs/secrets/*/prod/pe-prod.enc.env; do ./sops --decrypt "$file"; done \
+            | grep -E '^[A-Z0-9_]+=' | sort -u > out/.env)
+          # One name with two values means two services disagree; only names are printed
+          if cut -d= -f1 out/.env | uniq -d | grep .; then exit 1; fi
+
+      - name: 3. Build docker-compose.yml and .env
+        run: |
+          python3 -c 'import yaml' 2>/dev/null || sudo apt-get install -y -qq python3-yaml
+          python3 infra/scripts/render.py configs prod out
+
+      - name: 4. Copy the files to the VPS
+        env:
+          HOST: ${{ secrets.VPS_HOST }}
+          USER_NAME: ${{ secrets.VPS_USER }}
+          SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          (umask 077; printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy)
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          printf 'Host vps\n  HostName %s\n  User %s\n  IdentityFile ~/.ssh/deploy\n  IdentitiesOnly yes\n' \
+            "$HOST" "$USER_NAME" > ~/.ssh/config
+          # The Compose file, the secrets and the start scripts the containers mount
+          tar -cz -C out docker-compose.yml .env -C ../infra db kafka storage scripts/backup-db.sh \
+            | ssh vps "mkdir -p '$DEPLOY_DIR' && tar -xz --no-same-owner -C '$DEPLOY_DIR'"
+
+      - name: 5. Pull the images and start
+        run: |
+          ssh vps "cd '$DEPLOY_DIR' && bash -s" <<'REMOTE'
+          set -euo pipefail
+          export APP_UID="$(id -u)" APP_GID="$(id -g)"
+          # The signing key of b2b-auth is created on the first deployment and never leaves the server
+          mkdir -p keys
+          [ -f keys/b2b-auth.key.pem ] || (umask 077; openssl genpkey -algorithm RSA \
+            -pkeyopt rsa_keygen_bits:2048 -out keys/b2b-auth.key.pem 2>/dev/null)
+          docker compose pull --quiet
+          # The database first, to add the users of services added after it was created
+          docker compose up -d --wait b2b-db
+          docker compose exec -T b2b-db sh /opt/colima/add-schemas.sh < /dev/null
+          docker compose up -d --wait --remove-orphans
+          REMOTE
+
+      - name: 6. Check the deployment
+        run: |
+          ssh vps "cd '$DEPLOY_DIR' && bash -s" <<'REMOTE'
+          set -euo pipefail
+          docker compose ps --format '{{.Service}}  {{.Status}}'
+          # Without a token the bff must answer 401
+          api="http://$(docker compose port b2b-bff 8080)"
+          for attempt in {1..10}; do
+            code="$(curl -s -o /dev/null -w '%{http_code}' "$api/api/v1/brands" || true)"
+            [ "$code" = 401 ] && break
+            sleep 3
+          done
+          [ "$code" = 401 ] || { echo "the bff answered $code"; exit 1; }
+          curl -fsS -o /dev/null "http://$(docker compose port b2b-storage 8333)/healthz"
+          echo "deployment ok"
+          REMOTE
