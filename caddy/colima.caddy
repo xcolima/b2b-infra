@@ -1,0 +1,26 @@
+# Site for the Caddy already installed on the server: copy it into its Caddyfile
+# Only the API and the public images; the web runs on Vercel and forwards these two paths
+api.colima.vizook.com {
+	encode zstd gzip
+
+	handle /api/* {
+		reverse_proxy 127.0.0.1:8080
+	}
+
+	# Read access to the public bucket, without client credentials or query string
+	@media {
+		method GET HEAD
+		path /media/colima-public/*
+	}
+	handle @media {
+		uri strip_prefix /media
+		rewrite * {path}?
+		request_header -Authorization
+		header Cache-Control "public, max-age=31536000, immutable"
+		reverse_proxy 127.0.0.1:8333
+	}
+
+	handle {
+		respond 404
+	}
+}

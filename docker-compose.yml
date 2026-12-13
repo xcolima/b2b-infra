@@ -275,27 +275,7 @@ services:
       b2b-storage:
         condition: service_healthy
 
-  # Public entry with automatic HTTPS: only for the server, needs DOMAIN pointing to it
-  edge:
-    profiles: [edge]
-    image: caddy:2-alpine
-    restart: unless-stopped
-    mem_limit: 64m
-    environment:
-      DOMAIN: ${DOMAIN:-localhost}
-    ports:
-      - "80:80"
-      - "443:443"
-    volumes:
-      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro,z
-      - caddy-data:/data
-      - caddy-config:/config
-    depends_on:
-      - app-web
-
 volumes:
   db-data:
   storage-data:
   kafka-data:
-  caddy-data:
-  caddy-config:

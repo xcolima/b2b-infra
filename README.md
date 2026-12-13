@@ -1,61 +1,100 @@
-# Infraestructura local
+# b2b-infra
 
-Requisito: los repos `b2b-auth`, `b2b-cct`, `b2b-pim`, `b2b-bff`, `b2b-oms` y `app-web` junto a `infra/`.
+Docker Compose for the Colima stack, and the scripts that deploy it to a server.
 
-    cp .env.example .env      # completar las contraseñas
-    ../b2b-auth/dev-keys.sh   # clave de firma, una sola vez
+In production the web (`app-web`) runs on Vercel at `colima.vizook.com`. Its `vercel.ts` forwards `/api` and
+`/media/colima-public` to the origin in its `API_ORIGIN` variable (`https://api.colima.vizook.com`), so the browser sees a single origin and there is no CORS.
 
-## Modo desarrollo: solo la base en Docker
+## Local development
+
+Requirement: the repositories `b2b-auth`, `b2b-cct`, `b2b-pim`, `b2b-bff`, `b2b-oms` and `app-web` next to this
+folder, which must be named `infra`.
+
+    cp .env.example .env      # fill in the passwords
+    ../b2b-auth/dev-keys.sh   # signing key, only once
+
+Only the database, storage and Kafka, to run the services from the IDE:
 
     docker compose up -d
 
-Cada servicio se arranca desde su carpeta (`./mvnw spring-boot:run`, `pnpm dev`).
-La web queda en http://localhost:5173.
-
-## Modo completo: todo en Docker
+The whole stack, built from source, with the web at http://localhost:8088:
 
     docker compose --profile app up -d --build --wait
-    docker compose --profile app logs -f
     docker compose --profile app down
 
-Cada contenedor tiene un límite de memoria (`mem_limit`) y las JVM usan poco heap, para que todo quepa en un
-servidor de 4 GB. Si un servicio se reinicia por falta de memoria, sube su límite en `docker-compose.yml`.
+- One database, `colima`, with a user and a schema per service. `db/init.sh` only runs on an empty volume;
+  `docker compose down -v` recreates it and **deletes all data**.
+- Kafka listens on `localhost:9092` (`b2b-kafka:19092` between containers); `kafka/start.sh` creates the topics.
+- Storage is SeaweedFS with its S3 API on port 8333; `storage/start.sh` creates the public bucket.
 
-La web queda en http://localhost:8088. Solo ella publica un puerto; `bff`, `auth`, `pim`, `oms` y `cct` quedan en la red interna.
-Si tu usuario no es el 1000, define `APP_UID` y `APP_GID` en `.env`.
+## Deployment
 
-Base `colima`, con un usuario y un esquema por servicio: `bff`, `pim`, `oms`, `auth` y `cct`.
-En una base creada antes de `b2b-auth` o `b2b-cct`, `make infra-up` o `make run-all` (desde la raíz) crean
-sus usuarios y esquemas sin borrar datos.
+The **Deploy** workflow (Actions tab, manual, on `main`) does everything from GitHub. The server builds and
+clones nothing.
 
-En modo desarrollo, `b2b-auth` debe estar corriendo (`make run` en su carpeta): sin él no hay login
-ni llamadas entre servicios.
+| Step | What it does | Where |
+|---|---|---|
+| 1 | gets `b2b-infra` and `b2b-configs` | GitHub |
+| 2 | decrypts the `prod` secrets | GitHub |
+| 3 | builds `docker-compose.yml` and `.env` (`scripts/render.py`) | GitHub |
+| 4 | copies them, with the start scripts, over SSH | GitHub to VPS |
+| 5 | `docker compose pull` and `up` | VPS |
+| 6 | checks that the bff and the storage answer | VPS |
 
-`b2b-storage` (SeaweedFS, API S3 en el puerto 8333) arranca junto con la base y crea el bucket
-`colima-public`. En `.env` completa `PIM_STORAGE_SECRET_KEY` (por ejemplo, con `openssl rand -hex 24`).
-En modo desarrollo, para cargar las imágenes demo arranca `pim` con `PIM_STORAGE_SEED_DEMO=true`.
-`docker compose down -v` también borra los archivos.
+To release a new version, change `image.tag` in `b2b-configs` and run the workflow; only the changed containers
+are recreated. To roll back, restore the previous tag and run it again.
 
-`b2b-kafka` (Kafka 4.2.2 en modo KRaft, `localhost:9092`; entre contenedores `b2b-kafka:19092`) crea los topics
-`oms.order-commands`, `oms.order-replies`, `oms.order-events` y los `.dlt` de comandos y eventos. Si agregas un
-topic, recrea el contenedor (`make stop-all` y `make run-all`). Para ver mensajes: `make kafka-ui` desde la raíz,
-en http://localhost:8090.
+The server ends up with:
 
-El script `db/init.sh` solo corre con el volumen vacío. Para recrear la base,
-`docker compose down -v` (**borra todos los datos**).
+    /opt/colima/
+      docker-compose.yml  .env      rewritten on every deployment; .env holds the secrets, mode 600
+      db/  kafka/  storage/         start scripts mounted by the containers
+      scripts/backup-db.sh
+      keys/b2b-auth.key.pem         created on the first deployment
 
-## Servidor (VPS)
+### Prepare the server (once)
 
-1. Clona los repos `infra`, `b2b-auth`, `b2b-cct`, `b2b-pim`, `b2b-bff`, `b2b-oms` y `app-web` en la misma carpeta.
-2. En `infra/`: `cp .env.example .env` y completa todo con valores aleatorios (`openssl rand -hex 24`).
-   Define `DOMAIN` con tu dominio (su registro DNS debe apuntar a la IP del servidor) y, si tu usuario no es el 1000,
-   `APP_UID` y `APP_GID` con `id -u` e `id -g`.
-3. `../b2b-auth/dev-keys.sh` crea la clave de firma, una sola vez. Respáldala: sin ella los tokens dejan de ser válidos.
-4. `docker compose --profile app --profile edge up -d --build --wait`. Caddy pide el certificado solo; abre los puertos 80 y 443.
-   Con 4 GB de RAM, agrega 2 GB de swap antes de compilar.
-5. Respaldo de la base: `scripts/backup-db.sh` (guarda 14 copias en `backups/`); prográmalo con cron.
-6. Para actualizar un servicio: `git pull` en su repo y `docker compose --profile app up -d --build <servicio>`.
-   Si recreas `b2b-bff`, reinicia también la web: `docker compose restart app-web`.
+1. Install Docker with Compose. OpenSSL is also needed, and usually present.
+2. Add swap; a 4 GB server has little margin without it:
 
-Antes de abrirlo al público: cambia o elimina las cuentas demo (clave conocida) y quita `PIM_STORAGE_SEED_DEMO`
-del servicio `b2b-pim` si no quieres las imágenes demo.
+       sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile
+       sudo mkswap /swapfile && sudo swapon /swapfile
+       echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+
+3. Create a `deploy` user in the `docker` group (equivalent to root: use it only for this) and the folder:
+   `sudo install -d -o deploy -g deploy /opt/colima`.
+4. Let Docker pull the images: make the GHCR packages public, or `docker login ghcr.io` as `deploy` with a token
+   that only has `read:packages`.
+5. Point the DNS record of `api.colima.vizook.com` to the server, copy the site in `caddy/colima.caddy` to the
+   server's Caddyfile and reload Caddy. The stack only listens on `127.0.0.1`: bff on 8080, storage on 8333.
+
+### Prepare GitHub (once)
+
+1. SSH key for the server: `ssh-keygen -t ed25519 -f vps-deploy -N ''`; add `vps-deploy.pub` to
+   `~deploy/.ssh/authorized_keys`.
+2. SSH key to read the private configs: `ssh-keygen -t ed25519 -f configs-read -N ''`; add `configs-read.pub` as
+   a read-only deploy key of `b2b-configs`.
+3. In this repository, create the environment `prod` (Settings, Environments), limit it to `main` and add:
+
+| Secret | Value |
+|---|---|
+| `VPS_HOST`, `VPS_USER` | address of the server and `deploy` |
+| `VPS_SSH_KEY` | content of `vps-deploy` |
+| `VPS_KNOWN_HOSTS` | `ssh-keyscan -t ed25519 <host>`; compare the fingerprint with the server's |
+| `CONFIGS_DEPLOY_KEY` | content of `configs-read` |
+| `SOPS_AGE_KEY` | content of `prod.txt`, the age key |
+
+Delete the local copies of both private keys afterwards. The workflow logs of a public repository are public:
+no step may print configuration or secrets.
+
+The database passwords are set when its volume is created. Changing a `*_DB_PASSWORD` later also needs an
+`ALTER ROLE` in PostgreSQL.
+
+### Backups
+
+`/opt/colima/scripts/backup-db.sh` dumps the database to `/opt/colima/backups/` and keeps the last 14 copies;
+schedule it with cron. Also back up `keys/`.
+
+### Before opening it to the public
+
+The demo accounts have a known password, published in the contracts. Decide whether to keep them.
